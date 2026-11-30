@@ -2,6 +2,7 @@ import os
 import sys
 import io
 import json
+import math
 import contextlib
 import threading
 import tkinter as tk
@@ -168,6 +169,11 @@ class IRApp(tk.Tk):
         self.tree_tfidf = make_tree(self.tab_tfidf)
         self.tree_norm = make_tree(self.tab_norm)
         self.tree_vectors = make_tree(self.tab_vectors)
+        self.lbl_query_info = tk.Label(self.tab_query, text="", bg=CARD, fg=FG, font=("Segoe UI", 10, "bold"), anchor="w", justify="left")
+        self.lbl_query_info.pack(fill="x", padx=8, pady=(8, 4))
+        tk.Label(self.tab_query, text="Query terms", bg=CARD, fg=ACCENT, font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=8)
+        self.tree_query_terms = make_tree(self.tab_query)
+        tk.Label(self.tab_query, text="Matching documents & similarity", bg=CARD, fg=ACCENT, font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=8)
         self.tree_query = make_tree(self.tab_query)
         self.log = tk.Text(self.tab_log, wrap="word", bg=CARD, fg=FG, insertbackground=FG, font=("Consolas", 9), borderwidth=0)
         self.log.pack(fill="both", expand=True, padx=8, pady=8)
@@ -204,6 +210,9 @@ class IRApp(tk.Tk):
     def _append(self, text):
         self.log.insert("end", text)
         self.log.see("end")
+
+    def _set_query_info(self, text):
+        self.lbl_query_info.configure(text=text)
 
     def safe_set_table(self, tree, columns, rows):
         def apply():
@@ -363,7 +372,9 @@ class IRApp(tk.Tk):
         mode = self.mode_var.get()
         query = self.query_var.get().strip().lower()
         q_result = self.build_query_result(mode, query, df_pos, idf_map, norm_matrix, doc_ids)
+        self.safe_set_table(self.tree_query_terms, ["Query term", "Weighted TF", "Query TF-IDF", "Normalized query weight"], q_result.get("query_rows", []))
         self.safe_set_table(self.tree_query, q_result["columns"], q_result["rows"])
+        self.after(0, self._set_query_info, q_result.get("info", ""))
         self.append_output(f"[INFO] N={N}  terms={len(terms)}  mode={mode}  query='{query}'\n")
         if q_result["log"]:
             self.append_output(q_result["log"])
@@ -386,66 +397,83 @@ class IRApp(tk.Tk):
         self.safe_set_table(self.tree_vectors, ["Document", "Vector length"], vec_rows)
 
     def build_query_result(self, mode, query, df_pos, idf_map, norm_matrix, doc_ids):
+        empty = {"columns": ["Message"], "rows": [["No query entered."]], "log": "", "query_rows": [], "query_vector_length": 0.0, "info": ""}
         if not query:
-            return {"columns": ["Message"], "rows": [["No query entered."]], "log": ""}
-        lower = query
-        is_and_not = " and not " in lower
-        is_and = " and " in lower
-        if mode == "Auto":
-            if is_and_not:
-                mode = "AND NOT"
-            elif is_and:
-                mode = "AND"
-            elif " " in lower:
-                mode = "Phrase"
+            return empty
+        try:
+            lower = query
+            is_and_not = " and not " in lower
+            is_and = " and " in lower
+            if mode == "Auto":
+                if is_and_not:
+                    mode = "AND NOT"
+                elif is_and:
+                    mode = "AND"
+                elif " " in lower:
+                    mode = "Phrase"
+                else:
+                    mode = "Term"
+            if mode == "AND NOT":
+                parts = lower.split(" and not ", 1)
+                p1 = parts[0].strip().split()
+                p2 = parts[1].strip().split() if len(parts) > 1 else []
+                p1_docs = find_phrase_positions(df_pos, p1)
+                p2_docs = find_phrase_positions(df_pos, p2)
+                matched = sorted(set(p1_docs.keys()) - set(p2_docs.keys()))
+                q_terms = p1
+                kind = "Boolean AND NOT"
+                phrase_info = self._phrase_rows(p1_docs, p1) + self._phrase_rows(p2_docs, p2)
+            elif mode == "AND":
+                parts = lower.split(" and ", 1)
+                p1 = parts[0].strip().split()
+                p2 = parts[1].strip().split() if len(parts) > 1 else []
+                p1_docs = find_phrase_positions(df_pos, p1)
+                p2_docs = find_phrase_positions(df_pos, p2)
+                matched = sorted(set(p1_docs.keys()) & set(p2_docs.keys()))
+                q_terms = p1 + p2
+                kind = "Boolean AND"
+                phrase_info = self._phrase_rows(p1_docs, p1) + self._phrase_rows(p2_docs, p2)
+            elif mode == "Phrase":
+                term_list = lower.split()
+                phrase_docs = find_phrase_positions(df_pos, term_list)
+                matched = sorted(phrase_docs.keys())
+                q_terms = term_list
+                kind = "Phrase Query"
+                phrase_info = self._phrase_rows(phrase_docs, term_list)
             else:
-                mode = "Term"
-        if mode == "AND NOT":
-            parts = lower.split(" and not ", 1)
-            p1 = parts[0].strip().split()
-            p2 = parts[1].strip().split() if len(parts) > 1 else []
-            p1_docs = find_phrase_positions(df_pos, p1)
-            p2_docs = find_phrase_positions(df_pos, p2)
-            matched = sorted(set(p1_docs.keys()) - set(p2_docs.keys()))
-            q_terms = p1
-            kind = "Boolean AND NOT"
-            phrase_info = self._phrase_rows(p1_docs, p1) + self._phrase_rows(p2_docs, p2)
-        elif mode == "AND":
-            parts = lower.split(" and ", 1)
-            p1 = parts[0].strip().split()
-            p2 = parts[1].strip().split() if len(parts) > 1 else []
-            p1_docs = find_phrase_positions(df_pos, p1)
-            p2_docs = find_phrase_positions(df_pos, p2)
-            matched = sorted(set(p1_docs.keys()) & set(p2_docs.keys()))
-            q_terms = p1 + p2
-            kind = "Boolean AND"
-            phrase_info = self._phrase_rows(p1_docs, p1) + self._phrase_rows(p2_docs, p2)
-        elif mode == "Phrase":
-            term_list = lower.split()
-            phrase_docs = find_phrase_positions(df_pos, term_list)
-            matched = sorted(phrase_docs.keys())
-            q_terms = term_list
-            kind = "Phrase Query"
-            phrase_info = self._phrase_rows(phrase_docs, term_list)
-        else:
-            term_docs = find_term_docs(df_pos, lower)
-            matched = sorted(term_docs.keys())
-            q_terms = [lower]
-            kind = "Single Term Search"
-            phrase_info = [[d, "term occurrence", ", ".join(str(p) for p in sorted(term_docs[d]))] for d in matched]
-        q_norm, q_len = build_query_vector(q_terms, idf_map)
-        sims = compute_similarity(q_terms, q_norm, norm_matrix, matched)
-        ranked = sorted(sims.items(), key=lambda x: -x[1])
-        rows = [[d, fmt4(sims[d])] for d, _ in ranked]
-        if not rows:
-            rows = [["No matching documents", "0.0000"]]
-        ranked_str = " > ".join(d for d, _ in ranked) if ranked else "(none)"
-        log = f"[{kind}] query='{query}'\nQuery terms: {', '.join(q_terms)}\nQuery vector length = {fmt4(q_len)}\nMatched documents: {matched}\nRanking (highest first): {ranked_str}\n"
-        columns = ["Matched document", "Similarity"]
-        if phrase_info:
-            phrase_log = "\n".join(f"  {r[0]} | {r[1]} | {r[2]}" for r in phrase_info)
-            log = log + "\nPositions:\n" + phrase_log + "\n"
-        return {"columns": columns, "rows": rows, "log": log}
+                term_docs = find_term_docs(df_pos, lower)
+                matched = sorted(term_docs.keys())
+                q_terms = [lower]
+                kind = "Single Term Search"
+                phrase_info = [[d, "term occurrence", ", ".join(str(p) for p in sorted(term_docs[d]))] for d in matched]
+            q_norm, q_len = self.safe_query_vector(q_terms, idf_map)
+            sims = compute_similarity(q_terms, q_norm, norm_matrix, matched)
+            ranked = sorted(sims.items(), key=lambda x: -x[1])
+            rows = [[d, fmt4(sims[d])] for d, _ in ranked]
+            query_rows = [[t, fmt4(1.0), fmt4(idf_map.get(t, 0.0)), fmt4(q_norm.get(t, 0.0))] for t in q_terms]
+            ranked_str = " > ".join(d for d, _ in ranked) if ranked else "(none)"
+            if not rows:
+                rows = [["No matching documents", "0.0000"]]
+                log = f"[{kind}] query='{query}'\nNo matching documents found.\nQuery terms: {', '.join(q_terms) if q_terms else '(none)'}\nQuery vector length = {fmt4(q_len)}\n"
+                info = f"{kind} | query='{query}' | No matching documents found | Query vector length = {fmt4(q_len)}"
+            else:
+                log = f"[{kind}] query='{query}'\nQuery terms: {', '.join(q_terms)}\nQuery vector length = {fmt4(q_len)}\nMatched documents: {matched}\nRanking (highest first): {ranked_str}\n"
+                info = f"{kind} | query='{query}' | Query vector length = {fmt4(q_len)} | Matched: {', '.join(matched)} | Ranking: {ranked_str}"
+            columns = ["Matched document", "Similarity"]
+            if phrase_info:
+                phrase_log = "\n".join(f"  {r[0]} | {r[1]} | {r[2]}" for r in phrase_info)
+                log = log + "\nPositions:\n" + phrase_log + "\n"
+            return {"columns": columns, "rows": rows, "log": log, "query_rows": query_rows, "query_vector_length": q_len, "info": info}
+        except Exception as e:
+            return {"columns": ["Message"], "rows": [["Could not process query", str(e)]], "log": f"Could not process query '{query}'. {e}\n", "query_rows": [], "query_vector_length": 0.0, "info": f"Could not process query: {query}"}
+
+    def safe_query_vector(self, terms, idf_map):
+        q_tfidf = {t: 1.0 * idf_map.get(t, 0.0) for t in terms}
+        q_len = math.sqrt(sum(v * v for v in q_tfidf.values()))
+        if q_len == 0:
+            return {}, 0.0
+        q_norm = {t: round(v / q_len, 4) for t, v in q_tfidf.items()}
+        return q_norm, q_len
 
     def _phrase_rows(self, phrase_docs, term_list):
         rows = []
